@@ -15,5 +15,5 @@ Repository = "https://github.com/Winnougan/ComfyUI-H3-MoE"
 "Bug Tracker" = "https://github.com/Winnougan/ComfyUI-H3-MoE/issues"
 
 [tool.comfy]
-PublisherId = "YOUR_PUBLISHER_ID"
+PublisherId = "Winnougan"
 DisplayName = "H3 MoE (MiniMax-H3 shared + 8 experts)"
