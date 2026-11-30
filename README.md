@@ -1,4 +1,3 @@
-<img width="764" height="252" alt="04  block map" src="https://github.com/user-attachments/assets/4c339ae1-35bb-4343-94ae-6ff1a11b4511" /># H3 MoE for ComfyUI
 
 ComfyUI nodes to run the Agnes shared-expert + 8 routed experts variant of MiniMax-H3 FL2VA, and to build the experts file from your own compatible H3 model. Experimental community port; the MoE conversion, router and LoRA are by Agnes-AI, MiniMax-H3 is by MiniMax. Not affiliated with either. This repo contains code only, no model weights.
 
