@@ -1,7 +1,7 @@
 [project]
 name = "h3-moe"
 description = "Run the Agnes shared-expert + 8-expert MoE variant of MiniMax-H3 FL2VA, and build the experts file from your own compatible H3 model (int8, w3a8-w6a8, INT4 convrot, bf16)."
-version = "1.0.0"
+version = "1.0.1"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
