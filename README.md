@@ -1,4 +1,3 @@
-
 ComfyUI nodes to run the Agnes shared-expert + 8 routed experts variant of MiniMax-H3 FL2VA, and to build the experts file from your own compatible H3 model. Experimental community port; the MoE conversion, router and LoRA are by Agnes-AI, MiniMax-H3 is by MiniMax. Not affiliated with either. This repo contains code only, no model weights.
 
 ## What it does
@@ -8,11 +7,13 @@ ComfyUI nodes to run the Agnes shared-expert + 8 routed experts variant of MiniM
 <img width="764" height="252" alt="04  block map" src="https://github.com/user-attachments/assets/b0eb1c16-be02-4fc6-9647-5bbffa0209aa" />
 <img width="764" height="312" alt="05  Correcting block count estimates and drawing the diagram" src="https://github.com/user-attachments/assets/969ac4dc-d682-41f6-a191-e1c29ac6dbab" />
 
-Blocks 15-34 of MiniMax-H3 FL2VA have their feed-forward layers replaced by one shared expert (3,072 neurons, always on) plus one of eight private experts (6,144 neurons each), chosen per token by a learned router: `out = shared(x) + expert_e(x)`. Each token runs 9,216 of the dense layer's 14,336 neurons (64%).
+Blocks 15-34 of MiniMax-H3 FL2VA have their feed-forward layers replaced by one shared expert (3,072 neurons, always on) plus one of eight private experts (6,144 neurons each), chosen per token by a learned router: `out = shared(x) + expert_e(x)`. Each token runs 9,216 of the dense layer's 14,336 neurons (64%) in those blocks. Attention and the other blocks are unchanged.
+
+This is not a memory-saving feature and no speed-up is claimed. ComfyUI's dynamic VRAM manages your base model's weights as usual; the experts are kept in system RAM by this pack and copied to the GPU block by block. Benchmark on your own hardware.
 
 ## Nodes
 
-- **H3 MoE Build Experts**: cuts the experts out of a dense H3 file and writes an experts file (about 17 GB, int8).
+- **H3 MoE Build Experts**: cuts the experts out of a dense H3 file and writes an experts file (about 17 GB, int8). Optionally bakes in up to four extra LoRAs (see [LoRAs and MoE](#loras-and-moe)).
 - **H3 MoE Apply (shared + 8 experts)**: routes blocks 15-34 of a loaded model through the experts. Place it right after the model loader.
 - **H3 MoE Free Cache**: releases the experts from system RAM.
 
@@ -22,21 +23,51 @@ Blocks 15-34 of MiniMax-H3 FL2VA have their feed-forward layers replaced by one 
 2. Put Agnes's `init.json` and `step-60.safetensors` in `ComfyUI/models/h3_moe/`.
 3. Restart ComfyUI.
 
+Prebuilt experts files for some bases and finetunes are on Hugging Face: [Winnougan/MiniMax-H3-MoE-Experts](https://huggingface.co/Winnougan/MiniMax-H3-MoE-Experts). Each file only works with the base it was built from.
+
 ## Use
 
-1. Add **H3 MoE Build Experts**, choose your base model, `init.json` and the LoRA, set an output name that identifies the base, and run it (a few minutes).
+1. Add **H3 MoE Build Experts**, choose your base model, `init.json` and the router LoRA (`step-60.safetensors`), set an output name that identifies the base, and run it (a few minutes). If a file with that name already exists the node skips the build unless `overwrite` is on.
 2. Press `R` to refresh the node list.
 3. Load your base with Load Diffusion Model, add **H3 MoE Apply** after it, and select the experts file. Always pair an experts file with the exact base it was built from.
-4. In the console you should see `[H3 MoE] block 15: MoE forward is running`.
+4. In the console you should see `[H3 MoE] block 15: MoE forward is running`. Turn on `log_routing` in the Apply node to also print how many tokens each expert receives.
+
+## LoRAs and MoE
+
+In blocks 15-34 the dense feed-forward layers (`mlp.fc1` / `mlp.fc2`) are no longer used, so a LoRA's weights for those layers have nothing to patch and are skipped (you may see `lora key not loaded` warnings). The rest of the same LoRA (attention, AdaLN, and the FFN of blocks outside 15-34) still applies normally.
+
+To keep those FFN weights, bake the LoRA into the experts when you build:
+
+1. In **H3 MoE Build Experts**, pick a LoRA in one of the four `extra_lora` slots and set its strength. Leave a slot on `None` to skip it.
+2. Use a new output name for each combination, then build.
+3. In your workflow, load the LoRA as usual. Its FFN part for blocks 15-34 is already inside the experts and is not applied twice.
+
+How it works: each expert is a slice of the dense neurons, so the LoRA's change is sliced with the same neuron indices and added to each expert before the final int8 requantization.
+
+Things to know:
+- The strength is fixed when you build. Build with the strength you plan to use.
+- Every LoRA combination is its own experts file of about 17 GB.
+- Strengths add up. When stacking several LoRAs (for example a turbo LoRA, a character and a style), start the character and style lower and compare against the dense model with the same LoRAs loaded normally.
+- Supported LoRA formats: `lora_A` / `lora_B` (or `lora_down` / `lora_up`) with an optional `alpha`. If `alpha` is missing it is treated as equal to the rank. The node stops with a clear message if a LoRA has no FFN weights for the selected blocks or its shapes do not fit the model.
+- Not yet verified on every LoRA type. Compare a render against dense with the same LoRA before relying on it.
+
+Command line:
+
+```
+python h3_moe_convert.py --base base.safetensors --init init.json --lora step-60.safetensors --out h3_moe_experts_mymodel.safetensors --extra-lora turbo.safetensors:1.0 --extra-lora character.safetensors:0.8
+```
 
 ## Supported bases
 
-int8 (convrot or tensorwise), w3a8/w4a8/w5a8/w6a8 convrot, INT4 convrot, and bf16/fp16 H3 files with FL2VA layer sizes (hidden 5,376, FFN 14,336). fp8, mxfp8 and nvfp4 files are refused. Tested working on the FL2VA reference configuration; other models need a per-model test, because the router and LoRA were trained on the original FL2VA weights.
+int8 (convrot or tensorwise), w3a8/w4a8/w5a8/w6a8 convrot, INT4 convrot, and bf16/fp16 H3 files with FL2VA layer sizes (hidden 5,376, FFN 14,336). Weight names with a prefix such as `model.diffusion_model.blocks.15...` are detected automatically. fp8, mxfp8 and nvfp4 files are refused.
+
+The router and LoRA were trained on the original FL2VA weights. Reported working: FL2VA, REF2VA and several finetunes (see the Hugging Face page for the list). Some merges show visible artifacts, so convert each model and compare against the dense version before trusting it. A pruned model works only if its FFN is still 14,336 wide; the builder checks this and says so if the layout does not match `init.json`.
 
 ## Limitations
 
-- LoRAs that patch the FFN of blocks 15-34 do not apply (you will see `lora key not loaded` warnings).
-- About 17 GB of system RAM is held for the experts.
+- About 17 GB of system RAM is held for the experts, on top of your base model. 32 GB of RAM or more is recommended; 16 GB will not fit.
+- LoRAs that patch the FFN of blocks 15-34 need to be baked in at build time (see above).
+- Experts files are tied to the base they were built from.
 - Bypass other nodes that patch `mlp.forward`.
 
 ## Licenses
