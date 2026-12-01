@@ -213,6 +213,50 @@ class ConvertError(RuntimeError):
     pass
 
 
+class _PrefixedSafe:
+    """Read-only view of a safetensors file whose keys all start with `prefix`
+    (e.g. "model.diffusion_model."). Looks like a file with the prefix removed, so the rest of this
+    module can keep using plain "blocks.N.mlp...." names."""
+
+    def __init__(self, f, prefix):
+        self._f, self._p = f, prefix
+        self._keys = [k[len(prefix):] for k in f.keys() if k.startswith(prefix)]
+
+    def keys(self):
+        return self._keys
+
+    def get_tensor(self, name):
+        return self._f.get_tensor(self._p + name)
+
+    def get_slice(self, name):
+        return self._f.get_slice(self._p + name)
+
+
+def open_base(path, first, log=print):
+    """Open the dense H3 file. Works whether its keys are "blocks.15...." or carry a prefix such as
+    "model.diffusion_model.blocks.15....". Raises ConvertError with a readable message otherwise."""
+    from safetensors import safe_open
+
+    f = safe_open(path, "pt", device="cpu")
+    keys = list(f.keys())
+    suffix = f"blocks.{first}.mlp.fc2.weight"
+    prefixes = sorted({k[:-len(suffix)] for k in keys
+                       if k.endswith(suffix) and (len(k) == len(suffix) or k[-len(suffix) - 1] == ".")})
+    if not prefixes:
+        sample = [k for k in keys if ".mlp." in k][:3] or keys[:3]
+        raise ConvertError(
+            f"This base model has no '{suffix}' tensor, with or without a prefix such as "
+            f"'model.diffusion_model.'. Is it a MiniMax-H3 model with an FFN in block {first}? "
+            f"Example keys in the file: {sample}")
+    if len(prefixes) > 1:
+        raise ConvertError(f"Found '{suffix}' under several prefixes {prefixes}; cannot tell which one to use.")
+    prefix = prefixes[0]
+    if prefix:
+        log(f"base keys start with '{prefix}'; handled automatically")
+        return _PrefixedSafe(f, prefix)
+    return f
+
+
 def build_experts(base_path, init_path, lora_path, out_path, first=15, last=34, lora_scale=1.0,
                   device=None, blob_from=None, force=False, log=print, progress=None, cancel=None):
     """Build the experts file. Used by both the command line and the ComfyUI "H3 MoE Build Experts" node.
@@ -230,10 +274,16 @@ def build_experts(base_path, init_path, lora_path, out_path, first=15, last=34, 
     layers = list(range(first, last + 1))
     log(f"device={dev}  blocks={layers[0]}..{layers[-1]}")
 
-    base = safe_open(base_path, "pt", device="cpu")
+    base = open_base(base_path, first, log)
     lora = safe_open(lora_path, "pt", device="cpu")
     with open(init_path) as f:
         init = json.load(f)
+
+    have = set(base.keys())
+    absent = [L for L in layers if f"blocks.{L}.mlp.fc2.weight" not in have]
+    if absent:
+        raise ConvertError(f"The base model is missing the FFN of block(s) {absent[:6]}; "
+                           f"expected every block from {layers[0]} to {layers[-1]}.")
 
     # ---- inspect the base ------------------------------------------------------------
     k0 = f"blocks.{layers[0]}.mlp"
@@ -264,6 +314,11 @@ def build_experts(base_path, init_path, lora_path, out_path, first=15, last=34, 
     spec0 = init[str(layers[0])]
     shared_w, private_w = len(spec0["shared_indices"]), len(spec0["private_indices"][0])
     log(f"hidden={hidden} ffn={ffn} shared={shared_w} private={private_w} (x8)")
+    top = max(max(spec0["shared_indices"]), max(max(p) for p in spec0["private_indices"]))
+    if top >= ffn:
+        raise ConvertError(f"init.json refers to FFN neuron {top}, but this base's FFN is only {ffn} wide. "
+                           f"The partition was made for a different layout (a pruned or resized model "
+                           f"cannot use it).")
 
     H = hadamard(GROUP, dev)
 
