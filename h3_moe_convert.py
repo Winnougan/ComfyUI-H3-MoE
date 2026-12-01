@@ -4,6 +4,9 @@ Convert the Agnes "E8T1-shared1" MiniMax-H3 MoE package into a ComfyUI-friendly
 experts file, starting from a dense H3 checkpoint (any base: plain int8 convrot, or a mixed
 asym_w4a8_int8 / w6a8_int8 convrot finetune such as the "w4w6int8" releases).
 
+  v5: optional extra LoRAs (e.g. an 8-step turbo LoRA) are folded into the experts. A ComfyUI LoRA that patches
+      mlp.fc1 / mlp.fc2 in blocks 15..34 has nothing to patch once those layers are replaced by experts; here
+      its low-rank delta is sliced with the same neuron indices and added to each expert before requantizing.
   v4: bases may be int8 (convrot or tensorwise), w3a8 / w4a8 / w5a8 / w6a8 convrot, convrot_w4a4 (INT4),
       or unquantized bf16/fp16/fp32. fp8, mxfp8, nvfp4, svdquant and awq bases are refused with an error.
   v2: the base may now be a w4a8/w6a8 convrot file. It is dequantized with comfy_kitchen's own
@@ -41,6 +44,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import struct
 import time
@@ -257,8 +261,65 @@ def open_base(path, first, log=print):
     return f
 
 
+_LORA_RE = re.compile(r"(?:^|\.)blocks\.(\d+)\.mlp\.(fc1|fc2)\.(.+)$")
+_A_NAMES = ("lora_A.weight", "lora_down.weight", "lora_A.default.weight")
+_B_NAMES = ("lora_B.weight", "lora_up.weight", "lora_B.default.weight")
+
+
+class ExtraLora:
+    """A ComfyUI-style LoRA (keys like diffusion_model.blocks.15.mlp.fc1.lora_A.weight / lora_B.weight / alpha).
+    Only its mlp.fc1 / mlp.fc2 entries for the MoE blocks are used here; everything else stays a normal LoRA."""
+
+    def __init__(self, path, strength, layers, hidden, ffn, log=print):
+        from safetensors import safe_open
+        self.f = safe_open(path, "pt", device="cpu")
+        self.name = os.path.basename(path)
+        self.strength = float(strength)
+        self.hidden, self.ffn = hidden, ffn
+        self.idx = {}
+        for k in self.f.keys():
+            m = _LORA_RE.search(k)
+            if m:
+                self.idx.setdefault((int(m.group(1)), m.group(2)), {})[m.group(3)] = k
+        found = sum(1 for L in layers for tag in ("fc1", "fc2") if self._names(L, tag) is not None)
+        total = len(layers) * 2
+        if found == 0:
+            raise ConvertError(f"{self.name}: no mlp.fc1 / mlp.fc2 LoRA weights for blocks {layers[0]}..{layers[-1]}. "
+                               f"Nothing to fold in (only plain lora_A/lora_B or lora_down/lora_up LoRAs are supported).")
+        log(f"extra LoRA {self.name}: strength {self.strength:g}, FFN layers found {found}/{total}")
+        if found < total:
+            log(f"  warning: {total - found} FFN layers of this LoRA are missing for blocks {layers[0]}..{layers[-1]}")
+
+    def _names(self, L, tag):
+        e = self.idx.get((L, tag))
+        if not e:
+            return None
+        a = next((e[n] for n in _A_NAMES if n in e), None)
+        b = next((e[n] for n in _B_NAMES if n in e), None)
+        if a is None or b is None:
+            return None
+        return a, b, e.get("alpha")
+
+    def parts(self, L, tag, dev):
+        """(A, B, scale) as float32 on dev, or None. delta = scale * (B @ A) in the dense layer's original basis."""
+        names = self._names(L, tag)
+        if names is None:
+            return None
+        ka, kb, kalpha = names
+        A = self.f.get_tensor(ka).to(dev).float()
+        B = self.f.get_tensor(kb).to(dev).float()
+        r = A.shape[0]
+        alpha = float(self.f.get_tensor(kalpha).float().reshape(-1)[0].item()) if kalpha else float(r)
+        want_in, want_out = (self.hidden, 2 * self.ffn) if tag == "fc1" else (self.ffn, self.hidden)
+        if A.shape[1] != want_in or B.shape[0] != want_out or B.shape[1] != r:
+            raise ConvertError(f"{self.name}: block {L} {tag}: LoRA shapes A{tuple(A.shape)} B{tuple(B.shape)} "
+                               f"do not fit this model (expected in={want_in}, out={want_out})")
+        return A, B, self.strength * alpha / r
+
+
 def build_experts(base_path, init_path, lora_path, out_path, first=15, last=34, lora_scale=1.0,
-                  device=None, blob_from=None, force=False, log=print, progress=None, cancel=None):
+                  device=None, blob_from=None, force=False, log=print, progress=None, cancel=None,
+                  extra_loras=None):
     """Build the experts file. Used by both the command line and the ComfyUI "H3 MoE Build Experts" node.
 
     progress(done, total) is called after each block; cancel() may raise to abort (the partial file is removed).
@@ -320,6 +381,9 @@ def build_experts(base_path, init_path, lora_path, out_path, first=15, last=34, 
                            f"The partition was made for a different layout (a pruned or resized model "
                            f"cannot use it).")
 
+    # extra LoRAs to fold into the experts: [(path, strength), ...]
+    extras = [ExtraLora(p, s, layers, hidden, ffn, log) for p, s in (extra_loras or []) if abs(float(s)) > 0]
+
     H = hadamard(GROUP, dev)
 
     # ---- self-check against comfy_kitchen's own dequantizer (plain int8 base only) -----
@@ -351,6 +415,7 @@ def build_experts(base_path, init_path, lora_path, out_path, first=15, last=34, 
     meta = {"h3_moe": "shared_e8t1", "layers": f"{layers[0]}-{layers[-1]}", "hidden": hidden,
             "shared_width": shared_w, "private_width": private_w, "num_experts": 8,
             "convrot_groupsize": GROUP, "lora_merged": "step-60", "lora_scale": lora_scale,
+            "extra_loras": "; ".join(f"{e.name}@{e.strength:g}" for e in extras) or "none",
             "base_format": f"{q1.get('format') or 'float'}/{q2.get('format') or 'float'}",
             "base_file": base_path.replace("\\", "/").split("/")[-1]}
     hb, total = build_header(plan, meta)
@@ -375,6 +440,7 @@ def build_experts(base_path, init_path, lora_path, out_path, first=15, last=34, 
                 if not (torch.isfinite(W1).all() and torch.isfinite(W2).all()):
                     raise ConvertError(f"block {L}: dequantized weights contain NaN/inf; the base format was probably misread")
                 items = [("shared", spec["shared_indices"])] + [(f"experts.{e}", spec["private_indices"][e]) for e in range(8)]
+                ex_parts = [(ex.parts(L, "fc1", dev), ex.parts(L, "fc2", dev)) for ex in extras]
                 produced = []
                 for part, ids in items:
                     ids = torch.as_tensor(ids, dtype=torch.long, device=dev)
@@ -388,6 +454,13 @@ def build_experts(base_path, init_path, lora_path, out_path, first=15, last=34, 
                             w1 = w1 + lora_scale * (B @ A)
                         else:
                             w2 = w2 + lora_scale * (B @ A)
+                    for p1, p2 in ex_parts:                       # extra LoRAs, sliced with the same neuron ids
+                        if p1 is not None:
+                            A, B, sc = p1
+                            w1 = w1 + sc * (torch.cat((B[ids], B[ffn + ids])) @ A)
+                        if p2 is not None:
+                            A, B, sc = p2
+                            w2 = w2 + sc * (B @ A[:, ids])
                     for tag, w in (("fc1", w1), ("fc2", w2)):
                         q, s = quant_rot(w, H)
                         worst = max(worst, ((deq_unrot(q, s, H) - w).norm() / w.norm()).item())
@@ -433,10 +506,22 @@ def main():
     ap.add_argument("--last", type=int, default=34)
     ap.add_argument("--lora-scale", type=float, default=1.0, help="alpha / r  (64/64 = 1.0)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--extra-lora", action="append", default=[], metavar="PATH[:STRENGTH]",
+                    help="fold a ComfyUI LoRA's mlp.fc1/fc2 weights into the experts (repeatable), e.g. a turbo LoRA")
     ap.add_argument("--force", action="store_true", help="continue even if the self-check fails")
     a = ap.parse_args()
+    extra = []
+    for item in a.extra_lora:
+        path, _, tail = item.rpartition(":")
+        try:
+            if len(path) < 2:                      # "D:\\x.safetensors" splits at the drive colon: no strength given
+                raise ValueError
+            extra.append((path, float(tail)))
+        except ValueError:
+            extra.append((item, 1.0))
     try:
-        build_experts(a.base, a.init, a.lora, a.out, a.first, a.last, a.lora_scale, a.device, a.blob_from, a.force)
+        build_experts(a.base, a.init, a.lora, a.out, a.first, a.last, a.lora_scale, a.device, a.blob_from, a.force,
+                      extra_loras=extra)
     except ConvertError as e:
         raise SystemExit(str(e))
 
