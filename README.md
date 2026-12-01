@@ -52,6 +52,34 @@ Things to know:
 - Supported LoRA formats: `lora_A` / `lora_B` (or `lora_down` / `lora_up`) with an optional `alpha`. If `alpha` is missing it is treated as equal to the rank. The node stops with a clear message if a LoRA has no FFN weights for the selected blocks or its shapes do not fit the model, and warns if only some blocks are covered.
 - Not yet verified on every LoRA type. Compare a render against dense with the same LoRA before relying on it.
 
+### Comparison: character LoRA baked vs. loaded normally
+https://github.com/user-attachments/assets/2b6f914e-ba9c-46dd-a422-b3ea20496148
+Above: LoRA baked into the keys (captures full characte)
+
+https://github.com/user-attachments/assets/a237ec70-ef67-42ad-acfb-8fc05f77dfab
+Above: LoRA not baked into the keys and applied with regular LoRA node (doesn't capture the full character)
+
+
+
+Same base model, prompt, seed and settings (8 steps). Both runs use H3 MoE Apply and load the same two LoRAs in the workflow: an 8-step turbo fusion LoRA and a character LoRA. The only difference is the experts file.
+
+| | Experts file | Result |
+|---|---|---|
+| **A: LoRAs baked in** | Built with the turbo fusion and character LoRAs in the `extra_lora` slots (strength 1.0 each) | The character keeps her look |
+| **B: normal LoRA load only** | Built without extra LoRAs | The FFN part of the LoRAs is skipped in blocks 15-34 and the character drifts: she is not the same person |
+
+**A, baked (`MiniMax_H3_00042_.mp4`):**
+
+<!-- Drag MiniMax_H3_00042_.mp4 into the GitHub editor and paste the generated link here -->
+https://github.com/user-attachments/assets/REPLACE-WITH-00042-LINK
+
+**B, normal load (`MiniMax_H3_00037_.mp4`):**
+
+<!-- Drag MiniMax_H3_00037_.mp4 into the GitHub editor and paste the generated link here -->
+https://github.com/user-attachments/assets/REPLACE-WITH-00037-LINK
+
+Run log for A: all 20 MoE blocks (15-34) ran through the experts; 8 steps took 6:07 and the whole prompt 462 s on an RTX 3070 8 GB. This is one character, one seed and one prompt, so treat it as a single data point, not a guarantee: check your own LoRAs the same way. You can also confirm a bake with `check_baked_lora.py` (it prints the `extra_loras` metadata and how many of the 40 FFN layers each LoRA covers).
+
 Command line (repeat `--extra-lora PATH:STRENGTH` up to as many times as you need):
 
 ```
