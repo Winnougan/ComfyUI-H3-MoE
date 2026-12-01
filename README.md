@@ -13,8 +13,8 @@ This is not a memory-saving feature and no speed-up is claimed. ComfyUI's dynami
 
 ## Nodes
 
-- **H3 MoE Build Experts**: cuts the experts out of a dense H3 file and writes an experts file (about 17 GB, int8). Optionally bakes in up to four extra LoRAs (see [LoRAs and MoE](#loras-and-moe)).
-- **H3 MoE Apply (shared + 8 experts)**: routes blocks 15-34 of a loaded model through the experts. Place it right after the model loader.
+- **H3 MoE Build Experts**: cuts the experts out of a dense H3 file and writes an experts file (about 17 GB, int8). Can bake up to **four extra LoRAs** into the experts, each with its own strength (see [LoRAs and MoE](#loras-and-moe)).
+- **H3 MoE Apply (shared + 8 experts)**: routes blocks 15-34 through the experts. Place it right after the model loader.
 - **H3 MoE Free Cache**: releases the experts from system RAM.
 
 ## Install
@@ -28,19 +28,20 @@ Prebuilt experts files for some bases and finetunes are on Hugging Face: [Winnou
 ## Use
 
 1. Add **H3 MoE Build Experts**, choose your base model, `init.json` and the router LoRA (`step-60.safetensors`), set an output name that identifies the base, and run it (a few minutes). If a file with that name already exists the node skips the build unless `overwrite` is on.
-2. Press `R` to refresh the node list.
-3. Load your base with Load Diffusion Model, add **H3 MoE Apply** after it, and select the experts file. Always pair an experts file with the exact base it was built from.
-4. In the console you should see `[H3 MoE] block 15: MoE forward is running`. Turn on `log_routing` in the Apply node to also print how many tokens each expert receives.
+2. Optional: pick up to four LoRAs in the `extra_lora` slots to bake them in (see below). Use a new output name for every combination.
+3. Press `R` to refresh the node list.
+4. Load your base with Load Diffusion Model, add **H3 MoE Apply** after it, and select the experts file. Always pair an experts file with the exact base it was built from.
+5. In the console you should see `[H3 MoE] block 15: MoE forward is running`. Turn on `log_routing` in the Apply node to also print how many tokens each expert receives.
 
 ## LoRAs and MoE
 
-In blocks 15-34 the dense feed-forward layers (`mlp.fc1` / `mlp.fc2`) are no longer used, so a LoRA's weights for those layers have nothing to patch and are skipped (you may see `lora key not loaded` warnings). The rest of the same LoRA (attention, AdaLN, and the FFN of blocks outside 15-34) still applies normally.
+In blocks 15-34 the dense feed-forward layers (`mlp.fc1` / `mlp.fc2`) are no longer used, so a normal LoRA has nothing to patch there: its FFN weights for those blocks are skipped during the render (you may see `lora key not loaded` warnings). The rest of the same LoRA (attention, AdaLN, and the FFN of blocks outside 15-34) still applies normally.
 
-To keep those FFN weights, bake the LoRA into the experts when you build:
+**You can now bake up to four LoRAs into the experts** so their FFN weights for blocks 15-34 take effect:
 
-1. In **H3 MoE Build Experts**, pick a LoRA in one of the four `extra_lora` slots and set its strength. Leave a slot on `None` to skip it.
-2. Use a new output name for each combination, then build.
-3. In your workflow, load the LoRA as usual. Its FFN part for blocks 15-34 is already inside the experts and is not applied twice.
+1. In **H3 MoE Build Experts**, pick a LoRA in any of the four `extra_lora` slots (from `ComfyUI/models/loras`) and set its strength (-4.0 to 4.0). Leave a slot on `None`, or its strength at 0, to skip it.
+2. Use a new output name for each combination, then build. The baked LoRAs and strengths are recorded in the experts file's metadata (`extra_loras`).
+3. In your workflow, load the same LoRAs as usual. Their FFN part for blocks 15-34 is already inside the experts and is not applied twice; everything else in the LoRA applies normally.
 
 How it works: each expert is a slice of the dense neurons, so the LoRA's change is sliced with the same neuron indices and added to each expert before the final int8 requantization.
 
@@ -48,10 +49,10 @@ Things to know:
 - The strength is fixed when you build. Build with the strength you plan to use.
 - Every LoRA combination is its own experts file of about 17 GB.
 - Strengths add up. When stacking several LoRAs (for example a turbo LoRA, a character and a style), start the character and style lower and compare against the dense model with the same LoRAs loaded normally.
-- Supported LoRA formats: `lora_A` / `lora_B` (or `lora_down` / `lora_up`) with an optional `alpha`. If `alpha` is missing it is treated as equal to the rank. The node stops with a clear message if a LoRA has no FFN weights for the selected blocks or its shapes do not fit the model.
+- Supported LoRA formats: `lora_A` / `lora_B` (or `lora_down` / `lora_up`) with an optional `alpha`. If `alpha` is missing it is treated as equal to the rank. The node stops with a clear message if a LoRA has no FFN weights for the selected blocks or its shapes do not fit the model, and warns if only some blocks are covered.
 - Not yet verified on every LoRA type. Compare a render against dense with the same LoRA before relying on it.
 
-Command line:
+Command line (repeat `--extra-lora PATH:STRENGTH` up to as many times as you need):
 
 ```
 python h3_moe_convert.py --base base.safetensors --init init.json --lora step-60.safetensors --out h3_moe_experts_mymodel.safetensors --extra-lora turbo.safetensors:1.0 --extra-lora character.safetensors:0.8
@@ -66,8 +67,8 @@ The router and LoRA were trained on the original FL2VA weights. Reported working
 ## Limitations
 
 - About 17 GB of system RAM is held for the experts, on top of your base model. 32 GB of RAM or more is recommended; 16 GB will not fit.
-- LoRAs that patch the FFN of blocks 15-34 need to be baked in at build time (see above).
-- Experts files are tied to the base they were built from.
+- LoRAs that patch the FFN of blocks 15-34 only take effect if baked in at build time (up to four per experts file).
+- Experts files are tied to the base they were built from, and to the LoRAs and strengths baked into them.
 - Bypass other nodes that patch `mlp.forward`.
 
 ## Licenses
